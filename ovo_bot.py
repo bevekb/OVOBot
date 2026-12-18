@@ -22,15 +22,14 @@ import xml.etree.ElementTree as ET
 from datetime import datetime, timedelta, timezone
 from email.utils import parsedate_to_datetime
 from pathlib import Path
-from zoneinfo import ZoneInfo
 
 HERE = Path(__file__).resolve().parent
 CONFIG = HERE / "config.json"
 STATE = Path(os.environ.get("OVO_BOT_STATE", HERE / "state.json"))
 
-# These IDs are Drake the rapper. Drake White, Drake Milligan etc. have their own.
-TICKETMASTER_ID = "1319371"
-TICKETMASTER = f"https://www.ticketmaster.com/drake-tickets/artist/{TICKETMASTER_ID}"
+# Live Nation lists every Ticketmaster show, with sale and presale times. Ticketmaster's own
+# site isn't used because it refuses requests from GitHub's servers.
+# This ID is Drake the rapper. Drake White, Drake Milligan etc. have their own.
 LIVENATION_ID = "K8vZ917Gp47"
 LIVENATION = f"https://www.livenation.com/artist/{LIVENATION_ID}/drake-events"
 OFFICIAL = "https://drakerelated.com/"
@@ -106,49 +105,33 @@ def parse_time(value):
     return dt if dt.tzinfo else dt.replace(tzinfo=timezone.utc)
 
 
-def show(date, city, venue, url, onsale=None, fallback=""):
-    # Same date + city from two sites counts as one show
-    key = f"{date}|{city.strip().lower()}" if date and city else f"id|{fallback or url}"
-    return {"key": key, "date": date, "city": city, "venue": venue, "url": url, "onsale": onsale}
-
-
-def ticketmaster_shows(page, now):
-    m = re.search(r'id="__NEXT_DATA__"[^>]*>(.*?)</script>', page, re.S)
-    if not m:
-        raise Unreadable("no event data on the page")
-    try:
-        queries = json.loads(m[1])["props"]["pageProps"]["initialReduxState"]["api"]["queries"]
-    except (KeyError, TypeError, ValueError) as e:
-        raise Unreadable(f"event data has changed shape ({e!r})")
-    lists = [q["data"]["events"] for name, q in queries.items()
-             if name.startswith("artistEvents") and f'"{TICKETMASTER_ID}"' in name
-             and isinstance(q.get("data"), dict) and isinstance(q["data"].get("events"), list)]
-    if not lists:
-        raise Unreadable("no event list for Drake on the page")
-    shows = {}
-    for e in (e for events in lists for e in events):
-        if e.get("cancelled"):
+def sale_details(page):
+    """Sale times by event ID, from the data embedded in Live Nation's page."""
+    data = ""
+    for chunk in re.findall(r'self\.__next_f\.push\((\[1,.*?\])\)</script>', page, re.S):
+        try:
+            data += json.loads(chunk)[1]
+        except ValueError:
             continue
-        dates, venue = e.get("dates") or {}, e.get("venue") or {}
-        start = parse_time(dates.get("startDate"))
-        if start and start < now - timedelta(days=1):
+    details, decoder = {}, json.JSONDecoder()
+    for m in re.finditer(r'\{"event_data_type":', data):
+        try:
+            e = decoder.raw_decode(data, m.start())[0]
+        except ValueError:
             continue
-        if start and e.get("timeZone"):
-            try:
-                start = start.astimezone(ZoneInfo(e["timeZone"]))
-            except Exception:
-                pass
-        s = show(start.date().isoformat() if start else "", venue.get("city") or "",
-                 venue.get("name") or e.get("title") or "", e.get("url") or TICKETMASTER,
-                 dates.get("onsaleDate"), str(e.get("id", "")))
-        shows[s["key"]] = s
-    return list(shows.values())
+        onsale = parse_time(e.get("sales_start_datetime_utc"))
+        presales = [t for p in e.get("presales") or [] if (t := parse_time(p.get("start_datetime_utc")))
+                    and (not onsale or t < onsale)]
+        details[e.get("discovery_id")] = {
+            "url": e.get("url"), "onsale": onsale.isoformat() if onsale else None,
+            "presale": min(presales).isoformat() if presales else None}
+    return details
 
 
 def livenation_shows(page, now):
     if LIVENATION_ID not in page:
         raise Unreadable("not Drake's page")
-    shows = {}
+    details, shows = sale_details(page), {}
     for block in re.findall(r'<script[^>]*application/ld\+json[^>]*>(.*?)</script>', page, re.S):
         try:
             data = json.loads(block)
@@ -162,14 +145,21 @@ def livenation_shows(page, now):
             start = parse_time(e.get("startDate"))
             if start and start < now - timedelta(days=1):
                 continue
+            url = e.get("url") or LIVENATION
+            m = re.search(r"/event/([^/?]+)", url)
+            extra = details.get(m[1] if m else None, {})
             place = e.get("location") or {}
             place = place[0] if isinstance(place, list) and place else place
-            address = place.get("address") if isinstance(place, dict) else None
-            city = address.get("addressLocality", "") if isinstance(address, dict) else ""
-            s = show(start.date().isoformat() if start else "", city or "",
-                     (place.get("name") if isinstance(place, dict) else "") or e.get("name", ""),
-                     e.get("url") or LIVENATION)
-            shows[s["key"]] = s
+            place = place if isinstance(place, dict) else {}
+            address = place.get("address")
+            city = (address.get("addressLocality") if isinstance(address, dict) else "") or ""
+            date = start.date().isoformat() if start else ""
+            # VIP and other extra listings for the same night count as one show
+            key = f"{date}|{city.strip().lower()}" if date and city else f"id|{url}"
+            shows.setdefault(key, {
+                "key": key, "date": date, "city": city, "venue": place.get("name") or e.get("name", ""),
+                "url": extra.get("url") or url, "onsale": extra.get("onsale"),
+                "presale": extra.get("presale")})
     if not shows and not re.search(r"no upcoming shows", page, re.I):
         raise Unreadable("found neither shows nor the 'no upcoming shows' message")
     return list(shows.values())
@@ -235,6 +225,23 @@ def local_time(dt):
     return dt.astimezone().strftime("%a %b %-d, %-I:%M %p %Z")
 
 
+SALES = {"presale": "DRAKE PRESALE IS OPEN", "onsale": "DRAKE TICKETS ON SALE NOW"}
+
+
+def sale_summary(shows, now):
+    lines = []
+    for sale, name in (("presale", "Presale"), ("onsale", "General sale")):
+        times = [t for s in shows if (t := parse_time(s[sale]))]
+        upcoming = sorted(t for t in times if t > now)
+        if upcoming:
+            some = " (open now for some shows)" if len(upcoming) < len(times) else ""
+            first = "from " if len(set(upcoming)) > 1 else ""
+            lines.append(f"{name}: {first}{local_time(upcoming[0])}{some}")
+        elif times:
+            lines.append(f"{name}: open now")
+    return "\n".join(lines) or "Sale times aren't listed yet."
+
+
 def check(state, now, get=fetch, send=push, log=print):
     """Run every source once. State only records an alert after it was really sent."""
     known = state.setdefault("shows", {})
@@ -257,41 +264,34 @@ def check(state, now, get=fetch, send=push, log=print):
         broken.pop(name, None)
         return result
 
-    tm = read("Ticketmaster", TICKETMASTER, lambda p: ticketmaster_shows(p, now))
-    ln = read("Live Nation", LIVENATION, lambda p: livenation_shows(p, now))
-    merged = {s["key"]: s for s in (ln or []) + (tm or [])}  # Ticketmaster wins: has sale times
-    log(f"shows listed: Ticketmaster {'-' if tm is None else len(tm)}, "
-        f"Live Nation {'-' if ln is None else len(ln)}")
+    listed = read("Live Nation", LIVENATION, lambda p: livenation_shows(p, now))
+    log(f"shows listed: {'-' if listed is None else len(listed)}")
+    listed = listed or []
+    started = lambda s, sale: bool(parse_time(s.get(sale)) and parse_time(s[sale]) <= now)
 
-    new = [s for k, s in merged.items() if k not in known]
+    new = [s for s in listed if s["key"] not in known]
     if new:
-        times = [parse_time(s["onsale"]) for s in new]
-        upcoming = sorted(t for t in times if t and t > now)
-        notes = []
-        if any(t and t <= now for t in times):
-            notes.append("Some tickets are on sale now." if upcoming else "Tickets are on sale now.")
-        if upcoming:
-            notes.append(f"{'Next sale' if notes else 'On sale'} {local_time(upcoming[0])}.")
-        body = describe(new) + "\n\n" + " ".join(notes + ["Check the page for presales."])
-        link = new[0]["url"] if len(new) == 1 else (TICKETMASTER if tm else LIVENATION)
         send(f"DRAKE TOUR: {len(new)} new show{'s' if len(new) != 1 else ''} listed",
-             body, link, URGENT, ["rotating_light", "owl"])
+             describe(new) + "\n\n" + sale_summary(new, now),
+             new[0]["url"] if len(new) == 1 else LIVENATION, URGENT, ["rotating_light", "owl"])
         for s in new:
-            sale = parse_time(s["onsale"])
-            known[s["key"]] = {**s, "sale_alerted": bool(sale and sale <= now)}
+            known[s["key"]] = {**s, "alerted": [x for x in SALES if started(s, x)]}
 
     # Sale times can be added or moved later, so keep them current
-    for k, s in merged.items():
-        if s["onsale"] and s["onsale"] != known[k].get("onsale"):
-            known[k]["onsale"] = s["onsale"]
-            known[k]["sale_alerted"] = False
-    opened = [s for s in known.values()
-              if not s["sale_alerted"] and parse_time(s["onsale"]) and parse_time(s["onsale"]) <= now]
-    if opened:
-        send("DRAKE TICKETS ON SALE NOW", describe(opened),
-             opened[0]["url"] if len(opened) == 1 else TICKETMASTER, URGENT, ["tickets", "rotating_light"])
-        for s in opened:
-            s["sale_alerted"] = True
+    for s in listed:
+        for sale in SALES:
+            old = known[s["key"]]
+            if s[sale] and s[sale] != old.get(sale):
+                old[sale] = s[sale]
+                if not started(s, sale) and sale in old["alerted"]:
+                    old["alerted"].remove(sale)
+    for sale, title in SALES.items():
+        opened = [s for s in known.values() if sale not in s["alerted"] and started(s, sale)]
+        if opened:
+            send(title, describe(opened), opened[0]["url"] if len(opened) == 1 else LIVENATION,
+                 URGENT, ["tickets", "rotating_light"])
+            for s in opened:
+                s["alerted"].append(sale)
 
     tour_on_site = read("Drake's website", OFFICIAL, official_mentions_tour)
     if tour_on_site and not state.get("official"):
@@ -341,7 +341,7 @@ def main(args):
         return
     if "--test" in args:
         r = push("OVO Bot is connected", "Real alerts will look like this. Tap to open Drake's "
-                 "Ticketmaster page.", TICKETMASTER, URGENT, ["owl"])
+                 "Live Nation page.", LIVENATION, URGENT, ["owl"])
         print("ntfy accepted message", r["id"])
         return
     dry = "--dry-run" in args

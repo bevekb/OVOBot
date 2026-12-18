@@ -9,26 +9,26 @@ NOW = datetime(2027, 1, 10, 12, tzinfo=timezone.utc)
 NO_NEWS = "<rss><channel/></rss>"
 
 
-def tm_event(city="Toronto", start="2027-06-02T00:00:00Z", onsale="2027-01-15T15:00:00Z"):
-    return {"id": city, "title": "Drake", "url": f"https://tm/{city}", "timeZone": "America/Toronto",
-            "dates": {"startDate": start, "onsaleDate": onsale}, "venue": {"city": city, "name": "Arena"}}
-
-
-def tm_page(*events):
-    name = 'artistEvents({"artistId":"%s","page":0})' % d.TICKETMASTER_ID
-    data = {"props": {"pageProps": {"initialReduxState": {"api": {"queries": {
-        name: {"data": {"events": list(events)}}}}}}}}
-    return f'<script id="__NEXT_DATA__" type="application/json">{json.dumps(data)}</script>'
-
-
 def ln_page(*events):
-    blocks = "".join(f'<script type="application/ld+json">{json.dumps(e)}</script>' for e in events)
-    return d.LIVENATION_ID + (blocks or "There are no upcoming shows.")
+    """events: (city, start, presale, onsale) laid out the way Live Nation's page does it."""
+    ld, data = "", []
+    for city, start, presale, onsale in events:
+        ld += '<script type="application/ld+json">%s</script>' % json.dumps({
+            "@type": "MusicEvent", "startDate": start, "eventStatus": "https://schema.org/EventScheduled",
+            "url": f"https://ln/event/{city}/drake",
+            "location": {"name": "Arena", "address": {"addressLocality": city}}})
+        data.append({"event_data_type": "discovery", "discovery_id": city, "url": f"https://tm/{city}",
+                     "sales_start_datetime_utc": onsale,
+                     "presales": [{"start_datetime_utc": presale}] if presale else []})
+    text = '7:["x",{"events":%s}]' % json.dumps(data, separators=(",", ":"))
+    half = len(text) // 2  # the real page splits this data across script tags
+    push = "".join(f"<script>self.__next_f.push({json.dumps([1, t])})</script>"
+                   for t in (text[:half], text[half:]))
+    return d.LIVENATION_ID + ld + push + ("" if events else "There are no upcoming shows.")
 
 
-def ln_event(city, start, status="EventScheduled"):
-    return {"@type": "MusicEvent", "startDate": start, "eventStatus": f"https://schema.org/{status}",
-            "url": "https://ln/x", "location": {"name": "Arena", "address": {"addressLocality": city}}}
+TORONTO = ("Toronto", "2027-06-01T20:00:00-04:00", "2027-01-13T15:00:00Z", "2027-01-15T15:00:00Z")
+CHICAGO = ("Chicago", "2027-06-05T20:00:00-05:00", None, "2027-01-01T15:00:00Z")
 
 
 def news(*items):
@@ -41,7 +41,7 @@ def news(*items):
 class Bot(unittest.TestCase):
     def setUp(self):
         self.state, self.sent = {}, []
-        self.pages = {d.TICKETMASTER: tm_page(), d.LIVENATION: ln_page(),
+        self.pages = {d.LIVENATION: ln_page(),
                       d.OFFICIAL: "Drake Related", d.NEWS: NO_NEWS}
 
     def run_check(self, now=NOW, send=None):
@@ -53,32 +53,41 @@ class Bot(unittest.TestCase):
     def test_quiet_when_nothing_is_listed(self):
         self.assertEqual(self.run_check(), [])
 
-    def test_new_show_alerts_once_then_again_when_sale_opens(self):
-        self.pages[d.TICKETMASTER] = tm_page(tm_event())
-        self.pages[d.LIVENATION] = ln_page(ln_event("Toronto", "2027-06-01T20:00:00-04:00"))
-        self.assertEqual(self.run_check(), ["DRAKE TOUR: 1 new show listed"])  # one show, two sites
-        self.assertIn("On sale", self.sent[0][1])
+    def test_alerts_for_listing_then_presale_then_sale(self):
+        self.pages[d.LIVENATION] = ln_page(TORONTO)
+        self.assertEqual(self.run_check(), ["DRAKE TOUR: 1 new show listed"])
+        self.assertIn("Presale: ", self.sent[0][1])
+        self.assertEqual(self.state["shows"]["2027-06-01|toronto"]["url"], "https://tm/Toronto")
         self.assertEqual(self.run_check(), [])
+        self.assertEqual(self.run_check(NOW + timedelta(days=3, hours=4)), ["DRAKE PRESALE IS OPEN"])
         self.assertEqual(self.run_check(NOW + timedelta(days=5, hours=4)), ["DRAKE TICKETS ON SALE NOW"])
         self.assertEqual(self.run_check(NOW + timedelta(days=5, hours=5)), [])
 
     def test_mixed_sale_times_are_described_correctly(self):
-        self.pages[d.TICKETMASTER] = tm_page(tm_event(onsale="2027-01-01T15:00:00Z"), tm_event("Chicago"))
+        self.pages[d.LIVENATION] = ln_page(TORONTO, CHICAGO)
         self.run_check()
-        self.assertIn("Some tickets are on sale now. Next sale", self.sent[0][1])
+        self.assertIn("open now for some shows", self.sent[0][1])
+
+    def test_sale_time_added_later(self):
+        self.pages[d.LIVENATION] = ln_page(TORONTO[:2] + (None, None))
+        self.run_check()
+        self.assertIn("aren't listed yet", self.sent[0][1])
+        self.pages[d.LIVENATION] = ln_page(TORONTO)
+        self.assertEqual(self.run_check(), [])
+        self.assertEqual(self.run_check(NOW + timedelta(days=3, hours=4)), ["DRAKE PRESALE IS OPEN"])
 
     def test_added_dates_alert_again(self):
-        self.pages[d.TICKETMASTER] = tm_page(tm_event())
+        self.pages[d.LIVENATION] = ln_page(TORONTO)
         self.run_check()
-        self.pages[d.TICKETMASTER] = tm_page(tm_event(), tm_event("Chicago"))
+        self.pages[d.LIVENATION] = ln_page(TORONTO, CHICAGO)
         self.assertEqual(self.run_check(), ["DRAKE TOUR: 1 new show listed"])
 
     def test_past_shows_are_ignored(self):
-        self.pages[d.LIVENATION] = ln_page(ln_event("Cary", "2026-12-05", "EventCompleted")) + "no upcoming shows"
+        self.pages[d.LIVENATION] = ln_page(("Cary", "2026-12-05", None, None)) + "no upcoming shows"
         self.assertEqual(self.run_check(), [])
 
     def test_failed_push_is_retried(self):
-        self.pages[d.TICKETMASTER] = tm_page(tm_event())
+        self.pages[d.LIVENATION] = ln_page(TORONTO)
 
         def offline(*_):
             raise OSError("offline")
@@ -87,8 +96,8 @@ class Bot(unittest.TestCase):
         self.assertEqual(self.run_check(), ["DRAKE TOUR: 1 new show listed"])
 
     def test_one_broken_source_does_not_stop_the_rest_and_warns_once(self):
-        self.pages[d.TICKETMASTER] = "blocked"
-        self.pages[d.LIVENATION] = ln_page(ln_event("Toronto", "2027-06-01T20:00:00-04:00"))
+        self.pages[d.OFFICIAL] = "blocked"
+        self.pages[d.LIVENATION] = ln_page(TORONTO)
         self.assertEqual(self.run_check(), ["DRAKE TOUR: 1 new show listed"])
         titles = [t for i in range(1, 60) for t in self.run_check(NOW + timedelta(minutes=5 * i))]
         self.assertEqual(titles, ["OVO Bot needs a look"])
