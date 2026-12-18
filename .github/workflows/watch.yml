@@ -1,0 +1,48 @@
+name: OVO Bot
+
+on:
+  schedule:
+    - cron: "2-59/5 * * * *"   # every 5 minutes, offset from GitHub's busy top of the hour
+  workflow_dispatch:
+    inputs:
+      mode:
+        description: What to run
+        type: choice
+        options: [check, dry-run, test]
+        default: check
+
+permissions:
+  contents: write   # lets the bot save state.json, so it never sends an alert twice
+
+concurrency:
+  group: ovo-bot
+
+jobs:
+  watch:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    env:
+      NTFY_TOPIC: ${{ secrets.NTFY_TOPIC }}
+      TZ: ${{ secrets.TIMEZONE }}
+      MODE: ${{ inputs.mode || 'check' }}
+    steps:
+      - uses: actions/checkout@v7
+      - name: Check for Drake dates
+        run: |
+          case "$MODE" in
+            check) python3 ovo_bot.py ;;
+            *)     python3 ovo_bot.py "--$MODE" ;;
+          esac
+      # Saved only when something changed. The weekly heartbeat also changes it, which
+      # keeps the repo active: GitHub pauses schedules after 60 days without activity.
+      - name: Save state
+        if: always()
+        run: |
+          [ -f state.json ] || exit 0
+          git add state.json
+          git diff --cached --quiet && exit 0
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git commit -qm "Update state"
+          git pull -q --rebase
+          git push -q
