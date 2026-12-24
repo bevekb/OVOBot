@@ -1,7 +1,13 @@
 {
   "shows": {},
   "news": {},
-  "broken": {},
+  "broken": {
+    "News": {
+      "since": "2026-12-24T07:57:07.196450+00:00",
+      "fails": 1,
+      "warned": false
+    }
+  },
   "official": false,
   "heartbeat": "2026-12-18T08:49:46.437418+00:00"
 }
